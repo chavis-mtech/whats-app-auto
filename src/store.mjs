@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile, rename, open, unlink } from 'node:fs/promis
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { normalizeExpectedPhone } from './phone.mjs';
+import { chatbotDefaults, normalizeChatbotSettings } from './chatbot/settings.mjs';
 export async function openStore(directory) {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const lockPath = join(directory, 'instance.lock');
@@ -18,11 +19,12 @@ export async function openStore(directory) {
   try { state = JSON.parse(await readFile(path, 'utf8')); }
   catch (error) {
     if (error.code !== 'ENOENT') { await lock.close(); await unlink(lockPath); throw new Error('State cannot be read. Restore a backup; the file was not overwritten.'); }
-    state = { version: 1, token: randomBytes(32).toString('base64url'), passwordHash: '', confirmedAccount:'', settings: { mode:'demo', timezone:'Asia/Bangkok', allowedHosts:[], retention:500, expectedPhone:'',autoResume:false }, targets:[], jobs:[], runs:[], messages:[], contacts:[] };
+    state = { version: 1, token: randomBytes(32).toString('base64url'), passwordHash: '', confirmedAccount:'', settings: { mode:'demo', timezone:'Asia/Bangkok', allowedHosts:[], retention:500, expectedPhone:'',autoResume:false, chatbot:chatbotDefaults() }, targets:[], jobs:[], runs:[], messages:[], contacts:[] };
   }
   if (state.version !== 1 || !Array.isArray(state.jobs) || !Array.isArray(state.runs)) throw new Error('Unsupported or damaged state.');
   state.messageSequence=state.messageSequence||0;
   state.settings.autoResume=state.settings.autoResume===true;
+  state.settings.chatbot=normalizeChatbotSettings(undefined,state.settings.chatbot,{blockedFolders:[directory]});
   try {state.settings.expectedPhone=normalizeExpectedPhone(state.settings.expectedPhone||'',{allowEmpty:true});}
   catch {state.settings.autoResume=false;}
   // Never manufacture a verified account by converting a legacy local/LID-like value.

@@ -11,12 +11,15 @@ import { WhatsAppProvider } from './provider.mjs';
 import { createJobs,validateJob,nextRun } from './jobs.mjs';
 import { normalizeExpectedPhone } from './phone.mjs';
 import {createSessionMonitor} from './session-age.mjs';
+import { createChatbot } from './chatbot/pipeline.mjs';
+import { normalizeChatbotSettings } from './chatbot/settings.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 export async function createApplication({directory=process.env.WAA_DATA_DIR||join(process.env.LOCALAPPDATA||join(homedir(),'.local','share'),'WhatsAppAuto'),port=Number(process.env.WAA_PORT||4318),providerFactory}={}) {
   assert(Number.isInteger(port)&&port>=0&&port<=65535,'Invalid WAA_PORT.');
   const store=await openStore(directory);const provider=providerFactory?providerFactory(store,directory):new WhatsAppProvider(store,directory);
   const jobs=createJobs({store,provider,fetchData:url=>fetchJSON(url,store.state.settings.allowedHosts),blockedFolders:[directory],outboxDirectory:join(directory,'outbox')});
   const sessionMonitor=createSessionMonitor({store,provider,jobs});
+  const chatbot=createChatbot({store,wa:provider,jobs,directory});
   const filePreviews=new Map();
   const previewHash=job=>createHash('sha256').update(JSON.stringify([provider.mode,...['name','target','source','template','url','inboxJid','schedule','minutes','time','timezone','at','folder','extensions','settleSeconds','sendOnlyChanged','dateBasis','dateLocale','fileCount','filePeriod'].map(key=>job[key]??(key==='fileCount'?1:key==='filePeriod'?'latestDay':undefined))])).digest('hex');
   const requireFilePreview=(job,input)=>{if(!['file','fileText'].includes(job.source)||!job.enabled)return;const approval=filePreviews.get(input.previewToken);assert(approval&&approval.expires>Date.now()&&approval.hash===previewHash(job),'ดูตัวอย่างไฟล์และข้อความล่าสุดก่อนเปิดใช้งาน (ตัวอย่างมีอายุ 5 นาที)',409);filePreviews.delete(input.previewToken);};
@@ -58,12 +61,14 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
           assert(Number.isInteger(input.retention)&&input.retention>=50&&input.retention<=5000,'Message retention must be 50–5000.');
           input.expectedPhone=normalizeExpectedPhone(input.expectedPhone||'',{allowEmpty:true});
           try{new Intl.DateTimeFormat('en',{timeZone:input.timezone});}catch{assert(false,'Invalid timezone.');}
+          const chatbotSettings=normalizeChatbotSettings(input.chatbot,store.state.settings.chatbot,{blockedFolders:[directory]});
           const changedAccount=store.state.settings.mode!==input.mode||store.state.settings.expectedPhone!==input.expectedPhone;
+          if(changedAccount)chatbotSettings.enabled=false;
           const autoResume=input.autoResume===true&&!changedAccount;
           if(autoResume)assert(input.mode==='live'&&store.state.confirmedAccount===input.expectedPhone&&(store.state.settings.autoResume||provider.status==='connected'&&provider.account===input.expectedPhone),'Connect and confirm the expected live account before enabling automatic resume.',409);
           if(changedAccount){provider.disconnect();store.state.confirmedAccount='';for(const j of store.state.jobs)j.enabled=false;}
           const sessionNotifyEnabled=input.sessionNotifyEnabled===true,sessionNotifyTarget=String(input.sessionNotifyTarget||'');if(sessionNotifyEnabled){targetJid(sessionNotifyTarget);assert(input.mode==='live'&&store.state.targets.some(target=>target.mode==='live'&&target.jid===sessionNotifyTarget),'เลือกปลายทางที่อนุญาตในโหมดจริงก่อนเปิดแจ้งเตือน',403);}
-          store.state.settings={mode:input.mode,allowedHosts:input.allowedHosts,retention:input.retention,timezone:input.timezone,expectedPhone:input.expectedPhone||'',autoResume,sessionNotifyEnabled:sessionNotifyEnabled&&!changedAccount,sessionNotifyTarget};store.state.messages=store.state.messages.slice(-input.retention);await store.save();return send(200,{ok:true});
+          store.state.settings={mode:input.mode,allowedHosts:input.allowedHosts,retention:input.retention,timezone:input.timezone,expectedPhone:input.expectedPhone||'',autoResume,sessionNotifyEnabled:sessionNotifyEnabled&&!changedAccount,sessionNotifyTarget,chatbot:chatbotSettings};store.state.messages=store.state.messages.slice(-input.retention);await store.save();await chatbot.apply();return send(200,{ok:true});
         }
         if(path==='/api/token'&&method==='POST'){assert(browser,'API tokens can be revealed only in the local browser.',403);const input=await body(req);assert(verifyPassword(input.password,store.state.passwordHash),'Incorrect password.',401);if(input.rotate){store.state.token=randomBytes(32).toString('base64url');await store.save();}return send(200,{token:store.state.token});}
         if(path==='/api/password'&&method==='PUT'){const input=await body(req);assert(verifyPassword(input.current,store.state.passwordHash),'Incorrect password.',401);assert(typeof input.password==='string'&&input.password.length>=12&&input.password.length<=128,'New password must be 12–128 characters.');store.state.passwordHash=passwordHash(input.password);sessions.clear();await store.save();return send(200,{ok:true});}
@@ -131,11 +136,12 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
   for(const [method,urls] of routes)for(const url of urls){const schema={};if(['POST','PUT'].includes(method))schema.body=objectSchema;if(url.includes(':')){schema.params={type:'object',properties:Object.fromEntries([...url.matchAll(/:([a-z]+)/g)].map(match=>[match[1],{type:'string',minLength:1,maxLength:120}])),required:[...url.matchAll(/:([a-z]+)/g)].map(match=>match[1]),additionalProperties:false};}web.route({method,url,schema,handler});}
   for(const url of ['/','/*']){web.route({method:['GET','HEAD','DELETE','OPTIONS'],url,handler});web.route({method:['POST','PUT','PATCH'],url,schema:{body:objectSchema},handler});}
   try{await web.listen({port,host:'127.0.0.1'});}catch(error){await store.close();throw error;}actualPort=server.address().port;
+  await chatbot.apply();
   await provider.resumeOnStartup?.();
   const timer=setInterval(()=>jobs.tick().catch(()=>{}),2000);timer.unref();
   const ageTimer=setInterval(()=>sessionMonitor.tick().catch(()=>{}),60000);ageTimer.unref();
-  const close=async()=>{if(closing)return;closing=true;clearInterval(timer);clearInterval(ageTimer);provider.disconnect();await web.close();await store.close();};
-  return {server,framework:web,store,provider,jobs,sessionMonitor,port:actualPort,directory,close};
+  const close=async()=>{if(closing)return;closing=true;clearInterval(timer);clearInterval(ageTimer);await chatbot.stop();provider.disconnect();await web.close();await store.close();};
+  return {server,framework:web,store,provider,jobs,sessionMonitor,chatbot,port:actualPort,directory,close};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
   try {const app=await createApplication();console.log(`WhatsApp Auto is ready: http://127.0.0.1:${app.port}\nAutomatic resume defaults off; enabled confirmed live sessions may resume scheduled jobs.\nPrivate state: ${app.directory}`);for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>app.close().then(()=>process.exit(0)));}
