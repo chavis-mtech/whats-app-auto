@@ -39,19 +39,24 @@ export class WhatsAppProvider extends EventEmitter {
   }
   async openSocket(generation,resumeOnly=false) {
     try {
-      const {default:makeWASocket,useMultiFileAuthState,DisconnectReason,jidNormalizedUser,normalizeMessageContent}=await this.loadBaileys();
+      const {default:makeWASocket,useMultiFileAuthState,DisconnectReason,jidNormalizedUser,normalizeMessageContent,fetchLatestWaWebVersion}=await this.loadBaileys();
       if(!this.active||generation!==this.generation)return;
       const {state,saveCreds}=await useMultiFileAuthState(join(this.directory,'auth'));
       if(!this.active||generation!==this.generation)return;
       if(resumeOnly&&(!this.store.state.settings.autoResume||!this.credentialMatches(state.creds))){this.disconnect();this.status='needs_pairing';await this.disableResume('Automatic resume was disabled because the saved account/session changed. Pair manually.');return;}
       const logger={level:'silent',child(){return this;},trace(){},debug(){},info(){},warn(){},error(){},fatal(){}};
-      const sock=makeWASocket({auth:state,logger,markOnlineOnConnect:false,syncFullHistory:false,browser:['WhatsApp Auto','Chrome','1.0.0']});this.socket=sock;
+      let version;
+      if(fetchLatestWaWebVersion){
+        try{const result=await fetchLatestWaWebVersion({signal:AbortSignal.timeout(8000)});if(result.isLatest&&Array.isArray(result.version)&&result.version.length===3&&result.version.every(Number.isSafeInteger))version=result.version;}catch{}
+      }
+      if(!this.active||generation!==this.generation)return;
+      const sock=makeWASocket({auth:state,logger,markOnlineOnConnect:false,syncFullHistory:false,browser:['WhatsApp Auto','Chrome','1.0.0'],...(version?{version}:{})});this.socket=sock;
       const valid=()=>this.active&&generation===this.generation&&this.socket===sock;
       sock.ev.on('creds.update',()=>{this.authWrites=this.authWrites.then(async()=>{if(valid())await saveCreds();}).catch(()=>{this.lastError='Could not save linked-device credentials. Disconnect and check storage.';});});
       const contacts=async(items)=>{if(!valid())return;for(const c of items){if(!c.id)continue;const id=jidNormalizedUser(c.id);const old=this.store.state.contacts.find(x=>x.id===id);const item={id,name:c.name||c.notify||c.verifiedName||old?.name||id,source:'synced/observed'};if(old)Object.assign(old,item);else this.store.state.contacts.push(item);}this.store.state.contacts=this.store.state.contacts.slice(-2000);await this.store.save();};
       sock.ev.on('contacts.upsert',x=>contacts(x).catch(()=>{}));sock.ev.on('contacts.update',x=>contacts(x).catch(()=>{}));
       sock.ev.on('messaging-history.set',({contacts:items=[]})=>contacts(items).catch(()=>{}));
-      sock.ev.on('messages.upsert',async({messages,type})=>{if(!valid()||this.status!=='connected')return;try{for(const m of messages){if(!m.key?.remoteJid||m.key.remoteJid==='status@broadcast')continue;const body=normalizeMessageContent(m.message);const media=body?.documentMessage||body?.imageMessage||body?.videoMessage||body?.audioMessage;
+      sock.ev.on('messages.upsert',async({messages,type})=>{if(!valid()||this.status!=='connected')return;try{for(const m of messages){if(!m.key?.remoteJid||m.key.remoteJid==='status@broadcast')continue;const body=normalizeMessageContent(m.message);const media=/** @type {any} */ (body?.documentMessage||body?.imageMessage||body?.videoMessage||body?.audioMessage);
         const item={id:m.key.id,jid:m.key.remoteJid,text:body?.conversation||body?.extendedTextMessage?.text||media?.caption||'',time:Number(m.messageTimestamp||Date.now()/1000)*1000,fromMe:!!m.key.fromMe,mode:'live',history:type!=='notify',media:media?{fileName:media.fileName||'media',mimetype:media.mimetype||'application/octet-stream'}:undefined};
         await this.capture(item);if(m.pushName&&!item.fromMe)await contacts([{id:m.key.participant||item.jid,notify:m.pushName}]);
       }}catch{this.lastError='A message could not be saved. Check local storage.';}});
@@ -67,9 +72,9 @@ export class WhatsAppProvider extends EventEmitter {
           this.account=number;this.status='connected';this.qr='';this.retries=0;try{await this.refreshGroups();}catch{this.lastError='Connected; group refresh failed. Try refreshing again.';}
         }
         if(update.connection==='close'){
-          this.qr='';const code=update.lastDisconnect?.error?.output?.statusCode;
+          this.qr='';const code=/** @type {any} */ (update.lastDisconnect?.error)?.output?.statusCode;
           if(code===DisconnectReason.loggedOut){this.active=false;this.status='logged_out';this.store.state.confirmedAccount='';await this.disableResume('Device was logged out. Automatic resume was disabled. Unlink/reset the local session before pairing again.');return;}
-          this.status='reconnecting';if(++this.retries>6){this.active=false;this.status='disconnected';this.lastError='Reconnect attempts exhausted. Click Connect to retry.';return;}
+          this.status='reconnecting';if(++this.retries>6){this.active=false;this.status='disconnected';this.lastError=`Reconnect attempts exhausted${Number.isInteger(code)?` (code ${code})`:''}. Click Connect to retry.`;return;}
           this.timer=setTimeout(()=>{if(valid())this.openSocket(generation,resumeOnly);},Math.min(30000,1000*2**this.retries));this.timer.unref();
         }
       });
