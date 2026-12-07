@@ -3,7 +3,7 @@ import { openChatbotCache, answerKey, normalizeQuestion } from './store.mjs';
 import { createKnowledge } from './knowledge.mjs';
 import { buildPrompt, clampReply, NO_REPLY, FORMAT_VERSION, MAX_MESSAGE_CHARS } from './prompt.mjs';
 import { createProvider, isTestMode } from './providers.mjs';
-import { normalizeChatbotSettings } from './settings.mjs';
+import { normalizeChatbotSettings, effectiveChat } from './settings.mjs';
 import { isFollowupPhrase, buildFollowupPrompt, parseFollowupReply, formatFollowupReport, formatNudge, readLatestSummary } from './followup.mjs';
 
 const TOP_K = 4, MAX_QUEUE = 100, MAX_SEEN = 5000, MAX_COOLDOWNS = 1000, FOLLOWUP_MIN_GAP_MS = 120000, MAX_FOLLOWUPS = 50, MAX_AUDITED = 20, MAX_LOG_ROWS = 1500;
@@ -48,7 +48,9 @@ export const stripMentions = text => String(text ?? '').replace(/@\d{5,25}/g, ' 
 
 /** Version of everything that shapes an answer apart from the question and provider (global rules, format rules, length cap). */
 const providerIdentity = cfg => cfg.provider === 'ollama' ? `${cfg.provider}:${cfg.ollamaUrl}:${cfg.ollamaModel}:${cfg.ollamaTimeoutMs}` : cfg.provider === 'claude' ? `claude:${cfg.claudeModel}` : cfg.provider;
-const rulesVersion = cfg => createHash('sha256').update(JSON.stringify([FORMAT_VERSION, cfg.systemRules, cfg.maxReplyChars, providerIdentity(cfg)])).digest('hex').slice(0, 16);
+const rulesVersion = cfg => createHash('sha256').update(JSON.stringify([FORMAT_VERSION, cfg.systemRules, cfg.maxReplyChars, providerIdentity(cfg), [...cfg.knowledgeFolders].sort()])).digest('hex').slice(0, 16);
+/** Every folder that has to be indexed: the shared ones plus those of every chat that is switched on. */
+const indexedFolders = cfg => [...new Set([...cfg.knowledgeFolders, ...Object.values(cfg.chats).filter(rule => rule.enabled).flatMap(rule => rule.knowledgeFolders)])];
 
 /** Run one provider call with a timeout and an abort signal; the call is never retried. */
 async function callProvider(adapter, request, { timeoutMs, signal }) {
@@ -102,7 +104,8 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
   /** Keep a private rolling log of messages in the allowed groups (including history, the owner's and the bot's own) for the follow-up check. */
   function record(message, cfg) {
     try {
-      if (!cache || !cfg.followupEnabled || typeof message.jid !== 'string' || !message.jid.endsWith('@g.us') || !cfg.allowedJids.includes(message.jid)) return;
+      const rule = typeof message.jid === 'string' ? cfg.chats[message.jid] : undefined;
+      if (!cache || !rule?.enabled || !rule.followupEnabled || !message.jid.endsWith('@g.us')) return;
       if (message.mode && message.mode !== wa.mode) return;
       const text = (typeof message.text === 'string' ? message.text.trim() : '') || (message.media ? `[ส่งไฟล์ ${String(message.media.fileName || '').slice(0, 60)}]` : '');
       if (!text || typeof message.id !== 'string' || !message.id) return;
@@ -124,22 +127,22 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
     const { jid, id } = message;
     if (typeof jid !== 'string' || typeof id !== 'string' || !id) return ignore('invalid');
     if (message.mode && message.mode !== wa.mode) return ignore('wrong_mode');
-    if (jid.endsWith('@g.us') && !cfg.allowGroups) return ignore('group_blocked');
-    if (!cfg.allowedJids.includes(jid)) return ignore('not_allowed');
+    const rule = cfg.chats[jid];
+    if (!rule?.enabled) return ignore('not_allowed');
     if (!store.state.targets.some(target => target.jid === jid && target.mode === wa.mode)) return ignore('not_target');
     // Groups: only people on this group's allow-list may talk to the bot, and (by default) only when they @mention this account.
     let body = text;
     if (jid.endsWith('@g.us')) {
-      const senders = cfg.groupSenders[jid] || [];
+      const senders = rule.senders;
       if (!senders.length) return ignore('no_senders');
       if (!senderAllowed(message, senders)) return ignore('sender_not_allowed');
-      if (cfg.groupRequireMention) {
+      if (rule.requireMention) {
         if (!mentionsAccount(message, selfIds())) return ignore('not_mentioned');
         body = stripMentions(text);
         if (!body) return ignore('no_text');
       }
     }
-    const followup = jid.endsWith('@g.us') && cfg.followupEnabled && isFollowupPhrase(body, cfg.followupPhrases);
+    const followup = jid.endsWith('@g.us') && rule.followupEnabled && isFollowupPhrase(body, rule.followupPhrases);
     const key = followup ? followupKey(jid, id) : replyKey(jid, id), seenKey = `${jid}\n${id}`;
     if (seen.has(seenKey) || store.state.runs.some(run => run.key === key) || (followup && (store.state.followups || []).some(f => f.jid === jid && f.triggerId === id))) return ignore('duplicate');
     remember(seenKey);
@@ -173,10 +176,10 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
   }
 
   async function syncKnowledge(cfg) {
-    const sig = JSON.stringify(cfg.knowledgeFolders);
+    const folders = indexedFolders(cfg), sig = JSON.stringify(folders);
     if (now() - lastSyncAt < syncIntervalMs && sig === lastSyncSig) return;
     lastSyncAt = now(); lastSyncSig = sig;
-    try { if ((await knowledge.sync(cfg.knowledgeFolders)).changed) cache.clearAnswers(); }
+    try { if ((await knowledge.sync(folders)).changed) cache.clearAnswers(); }
     catch (error) { report('knowledge_error', error.code || error.name); }
   }
 
@@ -196,21 +199,23 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
 
   async function processOne(item) {
     const cfg = settings(), db = cache, kb = knowledge, signal = abort?.signal;
-    if (!db || !enabled()) return 'disabled';
-    if (cfg.provider === 'none') return 'no_provider';
+    const rule = cfg.chats[item.jid];
+    if (!db || !enabled() || !rule?.enabled) return 'disabled';
+    const use = { ...cfg, ...effectiveChat(cfg, rule) };   // this chat's provider / model / prompt, else the global defaults
+    if (use.provider === 'none') return 'no_provider';
     if (!wa.ready()) return 'not_ready';
-    if (cfg.knowledgeFolders.length) await syncKnowledge(cfg);
-    const identity = providerIdentity(cfg), key = answerKey({ question: normalizeQuestion(item.text), rulesVersion: rulesVersion(cfg), provider: identity });
+    if (use.knowledgeFolders.length) await syncKnowledge(cfg);
+    const identity = providerIdentity(use), key = answerKey({ question: normalizeQuestion(item.text), rulesVersion: rulesVersion(use), provider: identity });
     let reply = db.getAnswer(key), cached = reply !== null;
     if (cached) stats.cacheHits++;
     else {
       let raw;
       try {
         let adapter = adapters.get(identity);
-        if (!adapter) { adapter = providerFactory(cfg.provider, { testMode, ollamaUrl: cfg.ollamaUrl, ollamaModel: cfg.ollamaModel, claudeApiKey: () => store.state.secrets?.claudeApiKey ?? '', claudeModel: cfg.claudeModel, timeoutMs: cfg.provider === 'ollama' ? cfg.ollamaTimeoutMs : undefined }); adapters.set(identity, adapter); }
-        const prompt = buildPrompt({ systemRules: cfg.systemRules, chunks: cfg.knowledgeFolders.length ? kb.search(item.text, TOP_K) : [], message: item.text, maxReplyChars: cfg.maxReplyChars });
+        if (!adapter) { adapter = providerFactory(use.provider, { testMode, ollamaUrl: use.ollamaUrl, ollamaModel: use.ollamaModel, claudeApiKey: () => store.state.secrets?.claudeApiKey ?? '', claudeModel: use.claudeModel, timeoutMs: use.provider === 'ollama' ? use.ollamaTimeoutMs : undefined }); adapters.set(identity, adapter); }
+        const prompt = buildPrompt({ systemRules: use.systemRules, chunks: use.knowledgeFolders.length ? kb.search(item.text, TOP_K, use.knowledgeFolders) : [], message: item.text, maxReplyChars: cfg.maxReplyChars });
         stats.providerCalls++;
-        raw = await callProvider(adapter, { system: prompt.system, user: prompt.user, maxReplyChars: cfg.maxReplyChars }, { timeoutMs: cfg.provider === 'ollama' ? cfg.ollamaTimeoutMs : timeoutMs, signal });
+        raw = await callProvider(adapter, { system: prompt.system, user: prompt.user, maxReplyChars: cfg.maxReplyChars }, { timeoutMs: use.provider === 'ollama' ? use.ollamaTimeoutMs : timeoutMs, signal });
         if (raw !== null && raw !== undefined && typeof raw !== 'string') throw Object.assign(new Error('Provider returned a non-text reply.'), { code: 'bad_reply' });
       } catch (error) { stats.providerErrors++; report('provider_error', error.code || error.name); return 'provider_error'; }
       reply = raw === null || raw === undefined ? '' : clampReply(raw, cfg.maxReplyChars);
@@ -235,11 +240,13 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
    */
   async function processFollowup(item) {
     const cfg = settings(), db = cache, signal = abort?.signal;
-    if (!db || !enabled()) return 'disabled';
-    if (cfg.provider === 'none') return 'no_provider';
+    const rule = cfg.chats[item.jid];
+    if (!db || !enabled() || !rule?.enabled) return 'disabled';
+    const use = { ...cfg, ...effectiveChat(cfg, rule) };
+    if (use.provider === 'none') return 'no_provider';
     if (!wa.ready()) return 'not_ready';
-    const senders = cfg.groupSenders[item.jid] || [];
-    const windowMs = cfg.followupWindowHours * 3600 * 1000, t = now();
+    const senders = rule.senders;
+    const windowMs = rule.followupWindowHours * 3600 * 1000, t = now();
     const log = db.groupLog(item.jid, t - windowMs, MAX_LOG_ROWS);
     const numbered = new Map();
     const rows = log.map((row, index) => {
@@ -250,23 +257,23 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
       return { n, id: row.id, role, label, text: row.text, ts: row.ts, senderJid: row.senderJid, replyTo: row.replyTo ? numbered.get(row.replyTo) || '' : '' };
     });
     for (const row of rows) { if (row.replyTo && (row.role === 'allowed' || row.role === 'owner')) { const target = rows[row.replyTo - 1]; if (target && !target.answeredBy && target.n !== row.n) target.answeredBy = row.n; } }
-    const summary = cfg.summaryFolder ? await readLatestSummary(cfg.summaryFolder, { blockedFolders: [directory], timezone: store.state.settings.timezone }) : null;
+    const summary = rule.summaryFolder ? await readLatestSummary(rule.summaryFolder, { blockedFolders: [directory], timezone: store.state.settings.timezone }) : null;
     const usable = summary && !summary.error ? summary : null;
-    const identity = providerIdentity(cfg);
-    const entry = { id: randomBytes(8).toString('hex'), mode: wa.mode, jid: item.jid, groupName: groupName(item.jid), createdAt: t, triggerId: item.id, asker: item.asker?.senderName || contactName(item.asker?.senderPhone) || item.asker?.senderPhone || '', windowHours: cfg.followupWindowHours, messages: rows.length, model: cfg.provider === 'ollama' ? `ollama:${cfg.ollamaModel}` : cfg.provider === 'claude' ? `claude:${cfg.claudeModel}` : cfg.provider, summaryFile: usable?.name || '', summaryNote: summary?.error || '', status: 'checking', text: '', pending: 0, answered: 0, replies: [], audit: { provider: identity, system: '', user: '', raw: '', requests: [], droppedAsAnswered: [], notQuotable: [], skippedByLimit: [] } };
+    const identity = providerIdentity(use);
+    const entry = { id: randomBytes(8).toString('hex'), mode: wa.mode, jid: item.jid, groupName: groupName(item.jid), createdAt: t, triggerId: item.id, asker: item.asker?.senderName || contactName(item.asker?.senderPhone) || item.asker?.senderPhone || '', windowHours: rule.followupWindowHours, messages: rows.length, model: use.provider === 'ollama' ? `ollama:${use.ollamaModel}` : use.provider === 'claude' ? `claude:${use.claudeModel}` : use.provider, summaryFile: usable?.name || '', summaryNote: summary?.error || '', status: 'checking', text: '', pending: 0, answered: 0, replies: [], audit: { provider: identity, system: '', user: '', raw: '', requests: [], droppedAsAnswered: [], notQuotable: [], skippedByLimit: [] } };
     const list = (store.state.followups ||= []);
     list.push(entry);
     let text, pending = [];
-    if (!rows.length) text = formatFollowupReport({ pending: [], windowHours: cfg.followupWindowHours });
+    if (!rows.length) text = formatFollowupReport({ pending: [], windowHours: rule.followupWindowHours });
     else {
       let raw, parsed;
       try {
         let adapter = adapters.get(identity);
-        if (!adapter) { adapter = providerFactory(cfg.provider, { testMode, ollamaUrl: cfg.ollamaUrl, ollamaModel: cfg.ollamaModel, claudeApiKey: () => store.state.secrets?.claudeApiKey ?? '', claudeModel: cfg.claudeModel, timeoutMs: cfg.provider === 'ollama' ? cfg.ollamaTimeoutMs : undefined }); adapters.set(identity, adapter); }
-        const prompt = buildFollowupPrompt({ rows, windowHours: cfg.followupWindowHours, summary: usable, timeZone: store.state.settings.timezone, now: t });
+        if (!adapter) { adapter = providerFactory(use.provider, { testMode, ollamaUrl: use.ollamaUrl, ollamaModel: use.ollamaModel, claudeApiKey: () => store.state.secrets?.claudeApiKey ?? '', claudeModel: use.claudeModel, timeoutMs: use.provider === 'ollama' ? use.ollamaTimeoutMs : undefined }); adapters.set(identity, adapter); }
+        const prompt = buildFollowupPrompt({ rows, windowHours: rule.followupWindowHours, summary: usable, timeZone: store.state.settings.timezone, now: t });
         entry.audit.system = prompt.system; entry.audit.user = prompt.user;
         stats.providerCalls++;
-        raw = await callProvider(adapter, { system: prompt.system, user: prompt.user, maxReplyChars: 2000 }, { timeoutMs: cfg.provider === 'ollama' ? cfg.ollamaTimeoutMs : Math.max(timeoutMs, 60000), signal });
+        raw = await callProvider(adapter, { system: prompt.system, user: prompt.user, maxReplyChars: 2000 }, { timeoutMs: use.provider === 'ollama' ? use.ollamaTimeoutMs : Math.max(timeoutMs, 60000), signal });
         entry.audit.raw = String(raw ?? '').slice(0, 8000);
         parsed = parseFollowupReply(raw, new Set(rows.map(r => r.n)));
       } catch (error) {
@@ -279,7 +286,7 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
       // A message an allowed member (or the owner) quote-replied to is answered for certain, whatever the model says.
       pending = parsed.pending.filter(p => { const dropped = p.ref && rows[p.ref - 1]?.answeredBy; if (dropped) entry.audit.droppedAsAnswered.push(p.ref); return !dropped; });
       const timeOf = ref => { const row = rows.find(r => r.n === ref); return row ? new Intl.DateTimeFormat('th-TH', { timeZone: store.state.settings.timezone, hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date(row.ts)) : ''; };
-      text = formatFollowupReport({ pending, answered: parsed.answered, windowHours: cfg.followupWindowHours, timeOf });
+      text = formatFollowupReport({ pending, answered: parsed.answered, windowHours: rule.followupWindowHours, timeOf });
       entry.pending = pending.length; entry.answered = parsed.answered;
     }
     entry.text = text;
@@ -291,7 +298,7 @@ export function createChatbot({ store, wa, jobs, directory, now = Date.now, log 
       seenRefs.add(p.ref);
       const row = rows[p.ref - 1];
       if (!row || row.role === 'owner' || !row.senderJid) { entry.audit.notQuotable.push(p.ref); continue; }
-      if (plan.length - 1 >= cfg.followupMaxReplies) { entry.audit.skippedByLimit.push(p.ref); continue; }
+      if (plan.length - 1 >= rule.followupMaxReplies) { entry.audit.skippedByLimit.push(p.ref); continue; }
       plan.push({ kind: 'nudge', ref: p.ref, text: formatNudge({ owner: p.owner }), key: followupKey(item.jid, entry.id, `n${p.ref}`), quote: { id: row.id, participant: row.senderJid, text: row.text.slice(0, 500) } });
     }
     entry.status = 'sending'; trimFollowups(); await store.save();

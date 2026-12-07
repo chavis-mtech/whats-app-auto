@@ -12,10 +12,11 @@ import { createJobs,validateJob,nextRun } from './jobs.mjs';
 import { normalizeExpectedPhone } from './phone.mjs';
 import {createSessionMonitor} from './session-age.mjs';
 import { createChatbot } from './chatbot/pipeline.mjs';
-import { normalizeChatbotSettings } from './chatbot/settings.mjs';
+import { normalizeChatbotSettings, normalizeChatRule, effectiveChat } from './chatbot/settings.mjs';
 import { listOllamaModels, normalizeOllamaUrl, recommendOllamaModel, createProvider } from './chatbot/providers.mjs';
 import { buildPrompt, clampReply, NO_REPLY } from './chatbot/prompt.mjs';
 import { readLatestSummary } from './chatbot/followup.mjs';
+import { createKnowledge } from './chatbot/knowledge.mjs';
 import { normalizeFolder } from './file-source.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 export async function createApplication({directory=process.env.WAA_DATA_DIR||join(process.env.LOCALAPPDATA||join(homedir(),'.local','share'),'WhatsAppAuto'),port=Number(process.env.WAA_PORT||4318),providerFactory}={}) {
@@ -76,6 +77,16 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
           }catch(error){return send(200,{ok:false,code:String(error.code||error.name||'error').slice(0,60),ms:Date.now()-started});}
           finally{chatbotTesting=false;}
         }
+        if(path.startsWith('/api/chatbot/chats/')&&(method==='PUT'||method==='DELETE')){
+          // Settings of ONE chat (who may talk to the bot, which AI, prompt, follow-up). Switching a chat on also allows it as a destination.
+          const jid=targetJid(decodeURIComponent(path.slice('/api/chatbot/chats/'.length)));const current=store.state.settings.chatbot;
+          if(method==='DELETE'){const {[jid]:_removed,...rest}=current.chats;store.state.settings.chatbot={...current,chats:rest};await store.save();await chatbot.apply();return send(200,{ok:true});}
+          const input=await body(req);const rule=normalizeChatRule(input,current.chats[jid],{blockedFolders:[directory]});const use=effectiveChat(current,rule);
+          assert(use.provider!=='claude'||store.state.secrets.claudeApiKey,'ใส่ Claude API key ก่อน (หน้า ตั้งค่า → ChatBot → Claude)');
+          assert(use.provider!=='ollama'||use.ollamaModel,'เลือกโมเดล Ollama ก่อนบันทึก');
+          if(rule.enabled&&!store.state.targets.some(t=>t.jid===jid&&t.mode===provider.mode)){assert(store.state.targets.length<1000,'Too many destinations.');store.state.targets.push({jid,name:String(provider.groups?.find?.(g=>g.id===jid)?.name||store.state.contacts.find(c=>c.id===jid)?.name||jid).slice(0,100),mode:provider.mode});}
+          store.state.settings.chatbot={...current,chats:{...current.chats,[jid]:rule}};await store.save();await chatbot.apply();return send(200,{ok:true,rule});
+        }
         if(path==='/api/chatbot/claude-key'&&method==='POST'){
           const input=await body(req);const key=typeof input.key==='string'?input.key.trim():'';
           assert(/^[\x21-\x7e]{20,400}$/.test(key),'API key ไม่ถูกต้อง (ต้องเป็นอักขระ 20–400 ตัวและไม่มีช่องว่าง)');
@@ -86,6 +97,10 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
           // Without a key a Claude-backed bot cannot answer: switch it off instead of leaving it failing on every message.
           if(store.state.settings.chatbot.provider==='claude')store.state.settings.chatbot={...store.state.settings.chatbot,enabled:false};
           await store.save();await chatbot.apply();return send(200,{ok:true,...secretStatus('')});
+        }
+        if(path==='/api/chatbot/knowledge/inspect'&&method==='POST'){
+          const input=await body(req);assert(Array.isArray(input.folders)&&input.folders.length>=1&&input.folders.length<=20&&input.folders.every(f=>typeof f==='string'&&f.length<=2048),'ระบุโฟลเดอร์ 1–20 รายการ');
+          return send(200,{folders:await createKnowledge({cache:null,blockedFolders:[directory]}).inspect(input.folders.map(f=>normalizeFolder(f)))});
         }
         if(path==='/api/chatbot/summary/preview'&&method==='POST'){
           const input=await body(req);const folder=normalizeFolder(String(input.folder||''));
@@ -169,9 +184,9 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
   web.route({method:'POST',url:'/api/send',schema:{body:{type:'object',required:['target'],properties:{target:{type:'string',minLength:1,maxLength:120},text:{type:'string',minLength:1,maxLength:16000},file:{type:'object',required:['base64'],properties:{base64:{type:'string',maxLength:13981016},fileName:{type:'string',maxLength:500},mimetype:{type:'string',maxLength:200},caption:{type:'string',maxLength:4000}},additionalProperties:true}},anyOf:[{required:['text']},{required:['file']}],additionalProperties:true}},handler});
   const routes=[
     [['GET','HEAD'],['/api/health','/api/auth','/api/state','/api/qr','/api/contacts','/api/groups','/api/messages','/api/jobs','/api/runs','/api/export']],
-    ['POST',['/api/setup','/api/login','/api/logout','/api/connect','/api/disconnect','/api/token','/api/groups/refresh','/api/demo/incoming','/api/targets','/api/jobs/preview','/api/jobs','/api/chatbot/ollama/models','/api/chatbot/test','/api/chatbot/summary/preview','/api/chatbot/claude-key']],
-    ['PUT',['/api/settings','/api/password','/api/jobs/:id']],
-    ['DELETE',['/api/session','/api/messages','/api/targets/:jid','/api/jobs/:id','/api/chatbot/claude-key']],
+    ['POST',['/api/setup','/api/login','/api/logout','/api/connect','/api/disconnect','/api/token','/api/groups/refresh','/api/demo/incoming','/api/targets','/api/jobs/preview','/api/jobs','/api/chatbot/ollama/models','/api/chatbot/test','/api/chatbot/summary/preview','/api/chatbot/knowledge/inspect','/api/chatbot/claude-key']],
+    ['PUT',['/api/settings','/api/password','/api/jobs/:id','/api/chatbot/chats/:jid']],
+    ['DELETE',['/api/session','/api/messages','/api/targets/:jid','/api/jobs/:id','/api/chatbot/claude-key','/api/chatbot/chats/:jid']],
     ['POST',['/api/jobs/:id/:action','/api/chatbot/followups/:id/:action']]
   ];
   for(const [method,urls] of routes)for(const url of urls){const schema={};if(['POST','PUT'].includes(method))schema.body=objectSchema;if(url.includes(':')){schema.params={type:'object',properties:Object.fromEntries([...url.matchAll(/:([a-z]+)/g)].map(match=>[match[1],{type:'string',minLength:1,maxLength:120}])),required:[...url.matchAll(/:([a-z]+)/g)].map(match=>match[1]),additionalProperties:false};}web.route({method,url,schema,handler});}

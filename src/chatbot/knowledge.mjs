@@ -1,8 +1,8 @@
 import { opendir, lstat, realpath, open } from 'node:fs/promises';
-import { join, extname } from 'node:path';
+import { join, extname, sep } from 'node:path';
 import { constants } from 'node:fs';
 import { maxFileSize, normalizeFolder } from '../file-source.mjs';
-import { isWithin } from './paths.mjs';
+import { isWithin, canonicalSync } from './paths.mjs';
 
 export const KNOWLEDGE_EXTENSIONS = Object.freeze(['.txt', '.md', '.csv', '.json']);
 export const CHUNK_SIZE = 800;
@@ -144,11 +144,30 @@ export function createKnowledge({ cache, blockedFolders = [], maxFileBytes = max
       return result;
     },
 
-    /** Top-k chunks for a question, scored by weighted term frequency (rarer terms weigh more). */
-    search(question, k = 4) {
+    /** Read-only check of folders (what a person typed in settings): how many files would be indexed. Never indexes or stores anything. */
+    async inspect(folders) {
+      const blocked = await canonicalBlocked();
+      const out = [];
+      for (const raw of folders) {
+        let real;
+        try { real = await realpath(normalizeFolder(raw)); } catch { out.push({ folder: String(raw), ok: false, error: 'ไม่พบโฟลเดอร์นี้หรือเปิดไม่ได้' }); continue; }
+        if (blocked.some(b => isWithin(b, real))) { out.push({ folder: String(raw), ok: false, error: 'เป็นโฟลเดอร์ข้อมูลส่วนตัวของแอป ใช้ไม่ได้' }); continue; }
+        const counters = { skipped: 0, refused: 0 };
+        const files = await walk(real, blocked, counters);
+        out.push({ folder: real, ok: true, files: files.length, bytes: files.reduce((sum, file) => sum + file.size, 0), skipped: counters.skipped });
+      }
+      return out;
+    },
+
+    /**
+     * Top-k chunks for a question, scored by weighted term frequency (rarer terms weigh more).
+     * `folders` (optional) restricts the search to files inside those folders; an empty list matches nothing.
+     */
+    search(question, k = 4, folders = null) {
       const terms = queryTerms(question);
       if (!terms.length) return [];
-      const rows = cache.candidates(terms).map(row => ({ ...row, lower: row.text.toLowerCase() }));
+      const prefixes = Array.isArray(folders) ? folders.map(folder => { try { return canonicalSync(normalizeFolder(folder)) + sep; } catch { return null; } }).filter(Boolean) : null;
+      const rows = cache.candidates(terms, 300, prefixes).map(row => ({ ...row, lower: row.text.toLowerCase() }));
       const weights = terms.map(term => Math.log(1 + (rows.length + 1) / (rows.filter(row => row.lower.includes(term)).length + 0.5)));
       return rows
         .map(row => ({ row, score: terms.reduce((sum, term, index) => { const tf = countOccurrences(row.lower, term); return tf ? sum + weights[index] * (1 + Math.log(tf)) : sum; }, 0) }))

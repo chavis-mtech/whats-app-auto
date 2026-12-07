@@ -77,14 +77,19 @@ export async function openChatbotCache(directory, { now = Date.now, fileName = '
     /** Remove every chunk whose source folder is not in `keep`; returns the number of files dropped. */
     removeSourcesExcept: live(keep => { const set = new Set(keep); let removed = 0; for (const { source } of sql.sources.all()) if (!set.has(source)) { removed += sql.countSourceFiles.get(source).n; sql.deleteSource.run(source); } return removed; }),
     /** Chunks containing at least one of the (lower-case) terms, ordered by number of distinct terms matched. */
-    candidates: live((terms, limit = 300) => {
-      let statement = candidateStatements.get(terms.length);
+    /** `prefixes` (optional) limits the search to files whose path starts with one of these folder prefixes (each ending in the path separator). */
+    candidates: live((terms, limit = 300, prefixes = null) => {
+      const scoped = Array.isArray(prefixes) ? prefixes : null;
+      if (scoped && !scoped.length) return [];
+      const key = `${terms.length}:${scoped ? scoped.length : '*'}`;
+      let statement = candidateStatements.get(key);
       if (!statement) {
         const hits = terms.map(() => "(CASE WHEN lower(text) LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END)").join('+');
-        statement = db.prepare(`SELECT id, source, path, chunk_index, text, hits FROM (SELECT id, source, path, chunk_index, text, (${hits}) AS hits FROM knowledge_chunks) WHERE hits > 0 ORDER BY hits DESC, id LIMIT ?`);
-        candidateStatements.set(terms.length, statement);
+        const where = scoped ? `WHERE (${scoped.map(() => "path LIKE ? ESCAPE '\\'").join(' OR ')})` : '';
+        statement = db.prepare(`SELECT id, source, path, chunk_index, text, hits FROM (SELECT id, source, path, chunk_index, text, (${hits}) AS hits FROM knowledge_chunks ${where}) WHERE hits > 0 ORDER BY hits DESC, id LIMIT ?`);
+        candidateStatements.set(key, statement);
       }
-      return statement.all(...terms.map(term => `%${escapeLike(term)}%`), limit).map(row => ({ ...row }));
+      return statement.all(...terms.map(term => `%${escapeLike(term)}%`), ...(scoped ? scoped.map(prefix => `${escapeLike(prefix)}%`) : []), limit).map(row => ({ ...row }));
     }),
     /** Record one group message for the follow-up check. Duplicate (jid, id) pairs are ignored. Old rows are pruned periodically. */
     logMessage: live(row => {
