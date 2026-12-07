@@ -13,13 +13,17 @@ import { normalizeExpectedPhone } from './phone.mjs';
 import {createSessionMonitor} from './session-age.mjs';
 import { createChatbot } from './chatbot/pipeline.mjs';
 import { normalizeChatbotSettings } from './chatbot/settings.mjs';
+import { listOllamaModels, normalizeOllamaUrl, recommendOllamaModel, createProvider } from './chatbot/providers.mjs';
+import { buildPrompt, clampReply, NO_REPLY } from './chatbot/prompt.mjs';
+import { readLatestSummary } from './chatbot/followup.mjs';
+import { normalizeFolder } from './file-source.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 export async function createApplication({directory=process.env.WAA_DATA_DIR||join(process.env.LOCALAPPDATA||join(homedir(),'.local','share'),'WhatsAppAuto'),port=Number(process.env.WAA_PORT||4318),providerFactory}={}) {
   assert(Number.isInteger(port)&&port>=0&&port<=65535,'Invalid WAA_PORT.');
   const store=await openStore(directory);const provider=providerFactory?providerFactory(store,directory):new WhatsAppProvider(store,directory);
   const jobs=createJobs({store,provider,fetchData:url=>fetchJSON(url,store.state.settings.allowedHosts),blockedFolders:[directory],outboxDirectory:join(directory,'outbox')});
   const sessionMonitor=createSessionMonitor({store,provider,jobs});
-  const chatbot=createChatbot({store,wa:provider,jobs,directory});
+  const chatbot=createChatbot({store,wa:provider,jobs,directory});let chatbotTesting=false;
   const filePreviews=new Map();
   const previewHash=job=>createHash('sha256').update(JSON.stringify([provider.mode,...['name','target','source','template','url','inboxJid','schedule','minutes','time','timezone','at','folder','extensions','settleSeconds','sendOnlyChanged','dateBasis','dateLocale','fileCount','filePeriod'].map(key=>job[key]??(key==='fileCount'?1:key==='filePeriod'?'latestDay':undefined))])).digest('hex');
   const requireFilePreview=(job,input)=>{if(!['file','fileText'].includes(job.source)||!job.enabled)return;const approval=filePreviews.get(input.previewToken);assert(approval&&approval.expires>Date.now()&&approval.hash===previewHash(job),'ดูตัวอย่างไฟล์และข้อความล่าสุดก่อนเปิดใช้งาน (ตัวอย่างมีอายุ 5 นาที)',409);filePreviews.delete(input.previewToken);};
@@ -28,7 +32,8 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
   const parsedBodies=new WeakMap();
   async function body(req){assert(req.headers['content-type']?.startsWith('application/json'),'Use Content-Type: application/json.',415);const value=parsedBodies.get(req);assert(value&&typeof value==='object'&&!Array.isArray(value),'Invalid JSON body.');return value;}
 
-  const view=()=>({provider:provider.info(),sessionAge:sessionMonitor.info(),settings:store.state.settings,targets:store.state.targets.filter(t=>t.mode===provider.mode),jobs:store.state.jobs.filter(j=>j.mode===provider.mode),runs:store.state.runs.slice(0,300).map(({hash,key,...run})=>run),contacts:store.state.contacts.filter(c=>provider.mode==='demo'?c.source==='demo':c.source!=='demo'),groups:provider.groups,messages:store.state.messages.filter(m=>m.mode===provider.mode).slice(-300),version:'1.0.5'});
+  const secretStatus=value=>({set:Boolean(value),hint:value?`••••${String(value).slice(-4)}`:''});
+  const view=()=>({provider:provider.info(),sessionAge:sessionMonitor.info(),settings:store.state.settings,targets:store.state.targets.filter(t=>t.mode===provider.mode),jobs:store.state.jobs.filter(j=>j.mode===provider.mode),runs:store.state.runs.slice(0,300).map(({hash,key,...run})=>run),contacts:store.state.contacts.filter(c=>provider.mode==='demo'?c.source==='demo':c.source!=='demo'),groups:provider.groups,messages:store.state.messages.filter(m=>m.mode===provider.mode).slice(-300),followups:(store.state.followups||[]).filter(f=>f.mode===provider.mode).slice(-50),secrets:{claudeApiKey:secretStatus(store.state.secrets?.claudeApiKey)},version:'1.0.5'});
   const dispatch=async(req,res)=>{
     const headers={'content-type':'application/json; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff','x-frame-options':'DENY','referrer-policy':'no-referrer','content-security-policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"};
     const send=(status,value,extra={})=>{res.writeHead(status,{...headers,...extra});res.end(typeof value==='string'?value:JSON.stringify(value));};
@@ -55,6 +60,41 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
         if(!['GET','HEAD'].includes(method))assert(bearer||req.headers.origin===origin,'Browser changes require the application origin.',403);
         if(path==='/api/logout'&&method==='POST'){sessions.delete(cookie);return send(200,{ok:true},{'set-cookie':'waa=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0'});}
         if(path==='/api/state'&&method==='GET')return send(200,view());
+        if(path==='/api/chatbot/test'&&method==='POST'){
+          // Dry run of the prompt against the selected AI. Sends NOTHING to WhatsApp and does not touch saved settings.
+          assert(!chatbotTesting,'กำลังทดสอบอยู่ รอให้เสร็จก่อน',409);const input=await body(req);
+          const message=String(input.message??'').trim();assert(message&&message.length<=2000,'ข้อความทดสอบต้องยาว 1–2000 ตัวอักษร');
+          const cfg=normalizeChatbotSettings({provider:input.provider,systemRules:input.systemRules??'',maxReplyChars:input.maxReplyChars??1000,...(input.provider==='ollama'?{ollamaUrl:input.ollamaUrl,ollamaModel:input.ollamaModel,ollamaTimeoutMs:input.ollamaTimeoutMs}:{}),...(input.provider==='claude'&&typeof input.claudeModel==='string'?{claudeModel:input.claudeModel}:{})},undefined,{blockedFolders:[directory]});
+          assert(['ollama','claude'].includes(cfg.provider),'เลือก Ollama หรือ Claude ก่อนทดสอบ');
+          const prompt=buildPrompt({systemRules:cfg.systemRules,chunks:[],message,maxReplyChars:cfg.maxReplyChars});
+          chatbotTesting=true;const started=Date.now();
+          try{
+            const adapter=createProvider(cfg.provider,{ollamaUrl:cfg.ollamaUrl,ollamaModel:cfg.ollamaModel,claudeApiKey:()=>store.state.secrets.claudeApiKey,claudeModel:cfg.claudeModel,timeoutMs:cfg.provider==='ollama'?cfg.ollamaTimeoutMs:undefined,maxReplyChars:cfg.maxReplyChars});
+            const raw=await adapter.complete({system:prompt.system,user:prompt.user,maxReplyChars:cfg.maxReplyChars});
+            const reply=raw==null?'':clampReply(raw,cfg.maxReplyChars);
+            return send(200,{ok:true,reply:reply&&reply.toUpperCase()!==NO_REPLY?reply:'',noReply:!reply||reply.toUpperCase()===NO_REPLY,ms:Date.now()-started,promptChars:prompt.text.length});
+          }catch(error){return send(200,{ok:false,code:String(error.code||error.name||'error').slice(0,60),ms:Date.now()-started});}
+          finally{chatbotTesting=false;}
+        }
+        if(path==='/api/chatbot/claude-key'&&method==='POST'){
+          const input=await body(req);const key=typeof input.key==='string'?input.key.trim():'';
+          assert(/^[\x21-\x7e]{20,400}$/.test(key),'API key ไม่ถูกต้อง (ต้องเป็นอักขระ 20–400 ตัวและไม่มีช่องว่าง)');
+          store.state.secrets.claudeApiKey=key;await store.save();return send(200,{ok:true,...secretStatus(key)});
+        }
+        if(path==='/api/chatbot/claude-key'&&method==='DELETE'){
+          store.state.secrets.claudeApiKey='';
+          // Without a key a Claude-backed bot cannot answer: switch it off instead of leaving it failing on every message.
+          if(store.state.settings.chatbot.provider==='claude')store.state.settings.chatbot={...store.state.settings.chatbot,enabled:false};
+          await store.save();await chatbot.apply();return send(200,{ok:true,...secretStatus('')});
+        }
+        if(path==='/api/chatbot/summary/preview'&&method==='POST'){
+          const input=await body(req);const folder=normalizeFolder(String(input.folder||''));
+          const result=await readLatestSummary(folder,{blockedFolders:[directory],timezone:store.state.settings.timezone});
+          return send(200,result?.error?{ok:false,error:result.error}:{ok:true,name:result.name,modifiedAt:result.modifiedAt,chars:result.chars,excerpt:result.text.slice(0,500)});
+        }
+        const followupMatch=/^\/api\/chatbot\/followups\/([a-f0-9]{8,64})\/feedback$/.exec(path);
+        if(followupMatch&&method==='POST'){const input=await body(req);return send(200,await chatbot.feedbackFollowup(followupMatch[1],{verdict:input.verdict,note:input.note}));}
+        if(path==='/api/chatbot/ollama/models'&&method==='POST'){const input=await body(req);const url=normalizeOllamaUrl(input.url);const models=await listOllamaModels({baseUrl:url});return send(200,{url,models,recommended:recommendOllamaModel(models)});}
         if(path==='/api/settings'&&method==='PUT'){
           assert(!jobs.isBusy(),'Wait for the active task to finish.',409);const input=await body(req);assert(!jobs.isBusy(),'Wait for the active task to finish.',409);
           assert(['demo','live'].includes(input.mode),'Invalid mode.');assert(Array.isArray(input.allowedHosts)&&input.allowedHosts.length<=30&&input.allowedHosts.every(h=>typeof h==='string'&&h.length<=253&&/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}$/.test(h)),'Use up to 30 exact lowercase public hostnames.');
@@ -62,6 +102,7 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
           input.expectedPhone=normalizeExpectedPhone(input.expectedPhone||'',{allowEmpty:true});
           try{new Intl.DateTimeFormat('en',{timeZone:input.timezone});}catch{assert(false,'Invalid timezone.');}
           const chatbotSettings=normalizeChatbotSettings(input.chatbot,store.state.settings.chatbot,{blockedFolders:[directory]});
+          assert(input.chatbot===undefined||chatbotSettings.provider!=='claude'||store.state.secrets.claudeApiKey,'ใส่ Claude API key และกด “บันทึกคีย์” ก่อนเลือก Claude');
           const changedAccount=store.state.settings.mode!==input.mode||store.state.settings.expectedPhone!==input.expectedPhone;
           if(changedAccount)chatbotSettings.enabled=false;
           const autoResume=input.autoResume===true&&!changedAccount;
@@ -81,7 +122,7 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
         if(path==='/api/groups'&&method==='GET')return send(200,provider.groups);
         if(path==='/api/messages'&&method==='GET')return send(200,view().messages.filter(m=>!url.searchParams.get('jid')||m.jid===url.searchParams.get('jid')));
         if(path==='/api/messages'&&method==='DELETE'){store.state.messages=[];await store.save();return send(200,{ok:true});}
-        if(path==='/api/demo/incoming'&&method==='POST'){assert(provider.mode==='demo','Synthetic injection is available only in demo mode.',403);const input=await body(req);await provider.capture({id:randomBytes(12).toString('hex'),jid:targetJid(input.jid),text:String(input.text||'ข้อความตัวอย่างใหม่').slice(0,12000),time:Date.now(),fromMe:false,mode:'demo'});return send(201,{ok:true});}
+        if(path==='/api/demo/incoming'&&method==='POST'){assert(provider.mode==='demo','Synthetic injection is available only in demo mode.',403);const input=await body(req);const demoPhone=typeof input.sender==='string'&&/^\d{6,20}$/.test(input.sender)?input.sender:'';await provider.capture({id:randomBytes(12).toString('hex'),jid:targetJid(input.jid),text:String(input.text||'ข้อความตัวอย่างใหม่').slice(0,12000),time:Date.now(),fromMe:input.fromMe===true,mode:'demo',...(demoPhone&&input.fromMe!==true?{senderPhone:demoPhone,senderJid:`${demoPhone}@s.whatsapp.net`}:{}),...(input.senderName?{senderName:String(input.senderName).slice(0,80)}:{}),mentions:input.mentionBot===true?provider.selfIds():[],replyTo:typeof input.replyTo==='string'?input.replyTo.slice(0,80):''});return send(201,{ok:true});}
         if(path==='/api/targets'&&method==='POST'){const input=await body(req);const jid=targetJid(input.jid);assert(typeof input.name==='string'&&input.name.trim().length>0&&input.name.length<=100,'Destination name is required.');if(!store.state.targets.some(t=>t.jid===jid&&t.mode===provider.mode)){assert(store.state.targets.length<1000,'Too many destinations.');store.state.targets.push({jid,name:input.name.trim(),mode:provider.mode});await store.save();}return send(201,{ok:true});}
         if(path.startsWith('/api/targets/')&&method==='DELETE'){assert(!jobs.isBusy(),'Wait for the active send to finish.',409);const jid=decodeURIComponent(path.slice(13));store.state.targets=store.state.targets.filter(t=>!(t.jid===jid&&t.mode===provider.mode));for(const j of store.state.jobs)if(j.target===jid&&j.mode===provider.mode)j.enabled=false;await store.save();return send(200,{ok:true});}
         if(path==='/api/send'&&method==='POST'){const input=await body(req);const target=targetJid(input.target);let payload;if(input.file)payload=attachment(input.file);else{assert(typeof input.text==='string'&&input.text.trim().length>0&&input.text.length<=16000,'Text is required (maximum 16000).');payload={text:input.text};}return send(200,await jobs.submit(target,payload,{key:req.headers['idempotency-key']}));}
@@ -128,10 +169,10 @@ export async function createApplication({directory=process.env.WAA_DATA_DIR||joi
   web.route({method:'POST',url:'/api/send',schema:{body:{type:'object',required:['target'],properties:{target:{type:'string',minLength:1,maxLength:120},text:{type:'string',minLength:1,maxLength:16000},file:{type:'object',required:['base64'],properties:{base64:{type:'string',maxLength:13981016},fileName:{type:'string',maxLength:500},mimetype:{type:'string',maxLength:200},caption:{type:'string',maxLength:4000}},additionalProperties:true}},anyOf:[{required:['text']},{required:['file']}],additionalProperties:true}},handler});
   const routes=[
     [['GET','HEAD'],['/api/health','/api/auth','/api/state','/api/qr','/api/contacts','/api/groups','/api/messages','/api/jobs','/api/runs','/api/export']],
-    ['POST',['/api/setup','/api/login','/api/logout','/api/connect','/api/disconnect','/api/token','/api/groups/refresh','/api/demo/incoming','/api/targets','/api/jobs/preview','/api/jobs']],
+    ['POST',['/api/setup','/api/login','/api/logout','/api/connect','/api/disconnect','/api/token','/api/groups/refresh','/api/demo/incoming','/api/targets','/api/jobs/preview','/api/jobs','/api/chatbot/ollama/models','/api/chatbot/test','/api/chatbot/summary/preview','/api/chatbot/claude-key']],
     ['PUT',['/api/settings','/api/password','/api/jobs/:id']],
-    ['DELETE',['/api/session','/api/messages','/api/targets/:jid','/api/jobs/:id']],
-    ['POST',['/api/jobs/:id/:action']]
+    ['DELETE',['/api/session','/api/messages','/api/targets/:jid','/api/jobs/:id','/api/chatbot/claude-key']],
+    ['POST',['/api/jobs/:id/:action','/api/chatbot/followups/:id/:action']]
   ];
   for(const [method,urls] of routes)for(const url of urls){const schema={};if(['POST','PUT'].includes(method))schema.body=objectSchema;if(url.includes(':')){schema.params={type:'object',properties:Object.fromEntries([...url.matchAll(/:([a-z]+)/g)].map(match=>[match[1],{type:'string',minLength:1,maxLength:120}])),required:[...url.matchAll(/:([a-z]+)/g)].map(match=>match[1]),additionalProperties:false};}web.route({method,url,schema,handler});}
   for(const url of ['/','/*']){web.route({method:['GET','HEAD','DELETE','OPTIONS'],url,handler});web.route({method:['POST','PUT','PATCH'],url,schema:{body:objectSchema},handler});}

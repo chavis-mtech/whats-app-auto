@@ -23,6 +23,8 @@ export async function openStore(directory) {
   }
   if (state.version !== 1 || !Array.isArray(state.jobs) || !Array.isArray(state.runs)) throw new Error('Unsupported or damaged state.');
   state.messageSequence=state.messageSequence||0;
+  // Secrets typed into the settings page (e.g. the Claude API key). Never part of `settings`, so they are not sent to the browser or exported.
+  state.secrets={claudeApiKey:typeof state.secrets?.claudeApiKey==='string'?state.secrets.claudeApiKey:''};
   state.settings.autoResume=state.settings.autoResume===true;
   state.settings.chatbot=normalizeChatbotSettings(undefined,state.settings.chatbot,{blockedFolders:[directory]});
   try {state.settings.expectedPhone=normalizeExpectedPhone(state.settings.expectedPhone||'',{allowEmpty:true});}

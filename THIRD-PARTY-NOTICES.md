@@ -10,6 +10,7 @@ Runtime components include:
 | @whiskeysockets/baileys | 7.0.0-rc14 | MIT; installed package license remains under node_modules. Unofficial WhatsApp linked-device library. |
 | Fastify | 5.12.8 | MIT; installed package license remains under node_modules. |
 | qrcode | 1.5.4 | MIT; installed package license remains under node_modules. |
+| unpdf | 2.2.3 | MIT; installed package license remains under node_modules. Bundles a serverless build of Mozilla PDF.js (Apache-2.0) used only to read text from a local summary PDF. |
 | Tailwind CSS / @tailwindcss/node (build only) | 4.3.5 | MIT. Compiled local stylesheet shipped; compiler not a runtime dependency. |
 | Playwright (test only) | 1.58.2 | Apache-2.0; not included in the production dependency tree. |
 

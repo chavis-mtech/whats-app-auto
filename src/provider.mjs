@@ -6,6 +6,20 @@ import { assert } from './security.mjs';
 import { normalizeExpectedPhone,verifiedIdentityPhone } from './phone.mjs';
 import {notePairingCandidate,confirmObservedPairing,pairingIdentity,hasLinkedAuth} from './session-age.mjs';
 
+const phoneOf=jid=>/^(\d{6,20})(?::\d+)?@(?:s\.whatsapp\.net|c\.us)$/.exec(String(jid||''))?.[1]||'';
+const lidOf=jid=>{const found=/^(\d{5,25})(?::\d+)?@lid$/.exec(String(jid||''));return found?`${found[1]}@lid`:'';};
+const bareJid=jid=>String(jid||'').replace(/:\d+@/,'@');
+export const DEMO_SELF='66800000000@s.whatsapp.net';
+/** Sender, @mentions and quoted-message id of an incoming WhatsApp message (group sender fields exist only for others' group messages). */
+export function describeMessage(m,body){
+  const key=m?.key||{},group=String(key.remoteJid||'').endsWith('@g.us');
+  const ctx=Object.values(body||{}).map(v=>v&&typeof v==='object'?v.contextInfo:undefined).find(Boolean);
+  const out={mentions:(Array.isArray(ctx?.mentionedJid)?ctx.mentionedJid:[]).slice(0,20).map(bareJid),replyTo:typeof ctx?.stanzaId==='string'?ctx.stanzaId.slice(0,80):''};
+  if(group&&!key.fromMe){out.senderPhone=phoneOf(key.participantAlt)||phoneOf(key.participant);out.senderLid=lidOf(key.participant)||lidOf(key.participantAlt);if(key.participant)out.senderJid=bareJid(key.participant);}
+  if(m?.pushName&&!key.fromMe)out.senderName=String(m.pushName).slice(0,80);
+  return out;
+}
+
 export class WhatsAppProvider extends EventEmitter {
   constructor(store,directory,{loadBaileys=()=>import('@whiskeysockets/baileys'),now=Date.now}={}) { super();this.store=store;this.directory=directory;this.loadBaileys=loadBaileys;this.now=now;this.status='disconnected';this.qr='';this.groups=[];this.socket=null;this.active=false;this.retries=0;this.generation=0;this.authWrites=Promise.resolve(); }
   get mode() {return this.store.state.settings.mode;}
@@ -30,7 +44,7 @@ export class WhatsAppProvider extends EventEmitter {
     if(this.mode==='live')this.store.state.settings.expectedPhone=normalizeExpectedPhone(this.store.state.settings.expectedPhone);
     this.active=true;const generation=++this.generation;this.lastError='';
     if(this.mode==='demo') {
-      this.status='demo';this.groups=[{id:'120363000000001@g.us',name:'ทีมงานตัวอย่าง',size:3},{id:'120363000000002@g.us',name:'รายงานประจำวัน · ตัวอย่าง',size:5}];
+      this.status='demo';const demoMembers=[{phone:'66800000001'},{phone:'66800000002'}];this.groups=[{id:'120363000000001@g.us',name:'ทีมงานตัวอย่าง',size:3,members:demoMembers},{id:'120363000000002@g.us',name:'รายงานประจำวัน · ตัวอย่าง',size:5,members:demoMembers}];
       for(const c of [{id:'66800000001@s.whatsapp.net',name:'คุณมะลิ · ตัวอย่าง',source:'demo'},{id:'66800000002@s.whatsapp.net',name:'คุณต้น · ตัวอย่าง',source:'demo'}]) if(!this.store.state.contacts.some(x=>x.id===c.id)) this.store.state.contacts.push(c);
       if(!this.store.state.messages.length) await this.capture({id:'demo-welcome',jid:this.groups[0].id,text:'ยอดขายวันนี้ 12,500 บาท พร้อมสรุปรายงานแล้ว',time:Date.now(),fromMe:false,mode:'demo'});
       await this.store.save();return this.info();
@@ -58,7 +72,7 @@ export class WhatsAppProvider extends EventEmitter {
       sock.ev.on('messaging-history.set',({contacts:items=[]})=>contacts(items).catch(()=>{}));
       sock.ev.on('messages.upsert',async({messages,type})=>{if(!valid()||this.status!=='connected')return;try{for(const m of messages){if(!m.key?.remoteJid||m.key.remoteJid==='status@broadcast')continue;const body=normalizeMessageContent(m.message);const media=/** @type {any} */ (body?.documentMessage||body?.imageMessage||body?.videoMessage||body?.audioMessage);
         const item={id:m.key.id,jid:m.key.remoteJid,text:body?.conversation||body?.extendedTextMessage?.text||media?.caption||'',time:Number(m.messageTimestamp||Date.now()/1000)*1000,fromMe:!!m.key.fromMe,mode:'live',history:type!=='notify',media:media?{fileName:media.fileName||'media',mimetype:media.mimetype||'application/octet-stream'}:undefined};
-        await this.capture(item);if(m.pushName&&!item.fromMe)await contacts([{id:m.key.participant||item.jid,notify:m.pushName}]);
+        Object.assign(item,describeMessage(m,body));await this.capture(item);if(m.pushName&&!item.fromMe)await contacts([{id:m.key.participant||item.jid,notify:m.pushName}]);
       }}catch{this.lastError='A message could not be saved. Check local storage.';}});
       sock.ev.on('messages.update',async updates=>{if(!valid())return;let changed=false;for(const {key,update} of updates){if(Number(update.status)>=3){for(const run of this.store.state.runs)if(run.messageId===key.id){run.delivery=Number(update.status)>=4?'read':'delivered';changed=true;}}}if(changed)await this.store.save().catch(()=>{});});
       sock.ev.on('connection.update',async update=>{
@@ -81,12 +95,17 @@ export class WhatsAppProvider extends EventEmitter {
     } catch {this.active=false;this.status='disconnected';this.lastError='Connection could not start. Check internet and local session permissions.';}
   }
   disconnect() {this.active=false;this.generation++;clearTimeout(this.timer);this.socket?.end(new Error('Local disconnect'));this.socket=null;this.status='disconnected';this.qr='';this.account='';this.groups=[];}
-  async refreshGroups() {assert(this.mode==='demo'||this.status==='connected','Connect WhatsApp first.',409);if(this.mode==='live'){const generation=this.generation,socket=this.socket;const groups=await socket.groupFetchAllParticipating();if(!this.active||this.mode!=='live'||this.status!=='connected'||generation!==this.generation||socket!==this.socket)return this.groups;this.groups=Object.values(groups).map(g=>({id:g.id,name:g.subject,size:g.participants.length}));}return this.groups;}
+  async refreshGroups() {assert(this.mode==='demo'||this.status==='connected','Connect WhatsApp first.',409);if(this.mode==='live'){const generation=this.generation,socket=this.socket;const groups=await socket.groupFetchAllParticipating();if(!this.active||this.mode!=='live'||this.status!=='connected'||generation!==this.generation||socket!==this.socket)return this.groups;this.groups=Object.values(groups).map(g=>({id:g.id,name:g.subject,size:g.participants.length,members:g.participants.slice(0,1000).map(p=>({phone:phoneOf(p.phoneNumber)||phoneOf(p.id),lid:lidOf(p.id)||lidOf(p.lid)})).filter(x=>x.phone||x.lid)}));}return this.groups;}
+  /** JIDs under which other people can @mention this account (phone JID and LID). Empty until the account is known. */
+  selfIds() {if(this.mode==='demo')return [DEMO_SELF];const ids=[];if(this.account)ids.push(`${this.account}@s.whatsapp.net`);const lid=lidOf(this.socket?.user?.lid);if(lid)ids.push(lid);return ids;}
   ready() {return this.mode==='demo'?this.status==='demo':this.status==='connected';}
   async send(jid,payload) {
     assert(this.ready(),'WhatsApp is not connected.',409);
-    if(this.mode==='demo') {const id=`demo-${randomUUID()}`;await this.capture({id,jid,text:payload.text||payload.caption||'',media:payload.document?{fileName:payload.fileName,mimetype:payload.mimetype}:undefined,time:Date.now(),fromMe:true,mode:'demo'});return {id,status:'simulated'};}
-    const result=await this.socket.sendMessage(jid,payload);assert(result?.key?.id,'Provider returned no message ID.',502);
+    // `payload.quote` = {id,participant,text}: send as a WhatsApp quote-reply to that message.
+    const {quote,...content}=payload;
+    if(this.mode==='demo') {const id=`demo-${randomUUID()}`;await this.capture({id,jid,text:content.text||content.caption||'',media:content.document?{fileName:content.fileName,mimetype:content.mimetype}:undefined,time:Date.now(),fromMe:true,mode:'demo',...(quote?.id?{replyTo:String(quote.id)}:{})});return {id,status:'simulated'};}
+    const quoted=quote?.id?{key:{remoteJid:jid,fromMe:false,id:String(quote.id),...(jid.endsWith('@g.us')&&quote.participant?{participant:String(quote.participant)}:{})},message:{conversation:String(quote.text||'').slice(0,1000)}}:undefined;
+    const result=await this.socket.sendMessage(jid,content,quoted?{quoted}:undefined);assert(result?.key?.id,'Provider returned no message ID.',502);
     return {id:result.key.id,status:'submitted'};
   }
 }
