@@ -14,7 +14,7 @@
     "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "7.0.0-rc14",
+    "@whiskeysockets/baileys": "7.0.1",
     "fastify": "5.12.8",
     "qrcode": "1.5.4",
     "unpdf": "2.2.3"
