@@ -20,7 +20,7 @@
     "unpdf": "2.2.3"
   },
   "devDependencies": {
-    "@playwright/test": "1.58.2",
+    "@playwright/test": "1.65.2",
     "@tailwindcss/node": "4.3.5",
     "tailwindcss": "4.3.5"
   }
