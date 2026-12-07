@@ -1,0 +1,95 @@
+name: Release
+# Push a tag such as v1.0.6 to build the portable Windows ZIP and publish a GitHub Release.
+# Run manually (workflow_dispatch) to build the ZIP as a downloadable artifact WITHOUT publishing.
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    name: Build portable ZIP (win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Resolve version and check it matches package.json
+        id: version
+        shell: bash
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [ "$tag" != "$pkg" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${pkg}. Bump package.json first."
+              exit 1
+            fi
+          fi
+          echo "version=$pkg" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npx playwright install chromium
+      - run: npm test
+      - run: npm audit --omit=dev --audit-level=moderate
+
+      - name: Build release ZIP
+        shell: pwsh
+        run: ./scripts/release.ps1 -Version '${{ steps.version.outputs.version }}'
+
+      - name: Verify ZIP checksum
+        shell: pwsh
+        run: |
+          $zip = "release/WhatsAppAuto-${{ steps.version.outputs.version }}-win-x64.zip"
+          $expected = (Get-Content "$zip.sha256" -Raw).Split(' ')[0].Trim()
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "Checksum mismatch: $expected vs $actual" }
+          Write-Output "OK $actual"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: WhatsAppAuto-${{ steps.version.outputs.version }}-win-x64
+          path: |
+            release/WhatsAppAuto-${{ steps.version.outputs.version }}-win-x64.zip
+            release/WhatsAppAuto-${{ steps.version.outputs.version }}-win-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+  # Separate job so only publishing holds write permission; the build/test job never does.
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: WhatsAppAuto-${{ needs.build.outputs.version }}-win-x64
+          path: dist
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "WhatsApp Auto $VERSION" \
+            --generate-notes \
+            --verify-tag \
+            "dist/WhatsAppAuto-$VERSION-win-x64.zip" \
+            "dist/WhatsAppAuto-$VERSION-win-x64.zip.sha256"
