@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "build": "node scripts/build.mjs",
+    "watch": "node scripts/watch.mjs",
     "test": "node --test test/*.test.mjs",
     "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1"
   },

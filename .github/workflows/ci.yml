@@ -8,7 +8,8 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a run on main half way through a deployment.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # Build + full test suite. Windows is required: the app targets win-x64 and
   # several tests execute PowerShell.
@@ -26,6 +27,20 @@ jobs:
       - run: npm run build
       - run: npx playwright install chromium
       - run: npm test
+      - name: Package for deployment
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: ./scripts/release.ps1 -Version (Get-Content package.json -Raw | ConvertFrom-Json).version
+      - name: Upload deployment package
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: deploy-package
+          path: |
+            release/*.zip
+            release/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
       - name: Upload test diagnostics
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -49,6 +64,32 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm audit --omit=dev --audit-level=moderate
+
+  # Continuous deployment to the on-premises PC. Runs only after build, test and audit pass on main,
+  # and only once the repository variable DEPLOY_ENABLED is 'true'. The self-hosted runner must run
+  # interactively as the Windows user who owns the app data (not as a service).
+  deploy:
+    name: Deploy to Windows PC
+    if: vars.DEPLOY_ENABLED == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [verify, audit]
+    runs-on: [self-hosted, Windows, whatsapp-auto]
+    timeout-minutes: 15
+    concurrency:
+      group: deploy-whatsapp-auto
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: deploy-package
+          path: package
+      - name: Install and restart
+        shell: cmd
+        env:
+          # Stops the runner from killing the app when the job ends.
+          RUNNER_TRACKING_ID: ''
+        run: |
+          for %%F in (package\*.zip) do powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\deploy.ps1 -Zip "%%F"
 
   # Single stable check name to require in branch protection.
   ci-ok:

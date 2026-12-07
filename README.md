@@ -119,6 +119,19 @@ Changing the browser password invalidates sessions. Restart also invalidates bro
 
 Deleting the local session pauses all jobs; also unlink this device in the WhatsApp phone app. Deleting local files alone does not necessarily unlink it on the phone. Uninstall background startup and stop the app before deleting the extracted application. Private data is deliberately retained until you choose to remove it.
 
+## Continuous deployment to a Windows PC
+
+A push to `main` that passes build, test and audit is packaged and installed on a self-hosted GitHub Actions runner by `scripts/deploy.ps1`, into `%USERPROFILE%\Apps\WhatsAppAuto`. If the new version does not become ready, the previous one is restored. Use this only with a **private** repository: anyone who can change `main` can run code on that PC.
+
+One-time setup on the PC:
+
+1. Stop any app started from another folder (**Stop.cmd** there).
+2. GitHub repository → Settings → Actions → Runners → New self-hosted runner → Windows. Follow the shown commands, add the label `whatsapp-auto`, and answer **N** to running as a service.
+3. Keep `run.cmd` running under the same Windows user (for example, put a shortcut to it in `shell:startup`).
+4. Settings → Secrets and variables → Actions → Variables: add `DEPLOY_ENABLED` = `true`.
+
+A restart does not reconnect WhatsApp unless automatic reconnection is enabled in Settings, and a send interrupted by a deployment is recorded as `unknown`.
+
 ## Developer workflow
 
 ```powershell
@@ -129,7 +142,7 @@ npm test
 npm start
 ```
 
-Node 24.x is required. `npm run build` compiles local Tailwind CSS; `npm start` uses the same one-process server as the release. No Vite development server is needed. **No environment variable is needed to use the app**: every setting, including the Claude API key and model, is entered on the Settings page. The two variables below are optional developer overrides only (testing in an isolated folder or on another port); the Windows launcher and the `.cmd` files never require them:
+Node 24.x is required. `npm run build` compiles local Tailwind CSS; `npm start` uses the same one-process server as the release. While editing, `npm run watch` (or double-click **Watch.cmd** in a source checkout) rebuilds on every save in `public\`; refresh the browser to see the change. No Vite development server is needed. **No environment variable is needed to use the app**: every setting, including the Claude API key and model, is entered on the Settings page. The two variables below are optional developer overrides only (testing in an isolated folder or on another port); the Windows launcher and the `.cmd` files never require them:
 
 ```powershell
 $env:WAA_DATA_DIR = 'C:\MyPrivateTest\WhatsAppAuto'
